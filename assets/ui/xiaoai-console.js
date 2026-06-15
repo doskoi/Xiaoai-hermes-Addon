@@ -5660,6 +5660,7 @@ function initConsolePage() {
       trimmed === previous
     ) {
       renderWorkspaceFileEditor();
+      showToast(`${selected.filename} 内容没有变化。`, "info");
       return;
     }
 

@@ -5537,8 +5537,16 @@ class XiaoaiCloudPlugin {
         config: PluginConfig
     ): Promise<ConsoleWorkspaceState> {
         const agentId = readString(config.hermesAgent) || "main";
-        const globalConfig = await readHermesPluginConfig(this.serviceStateDir);
-        const { agentConfig } = this.readAgentConfig(globalConfig, agentId);
+        let globalConfig = await readHermesPluginConfig(this.serviceStateDir);
+        let { agentConfig } = this.readAgentConfig(globalConfig, agentId);
+        if (!agentConfig) {
+            const mainConfig = await readHermesMainConfig().catch(() => undefined);
+            const mainResult = this.readAgentConfig(mainConfig, agentId);
+            if (mainResult.agentConfig) {
+                globalConfig = mainConfig;
+                agentConfig = mainResult.agentConfig;
+            }
+        }
         const workspacePath = this.resolveAgentWorkspacePath(
             agentId,
             agentConfig,
@@ -8240,8 +8248,16 @@ class XiaoaiCloudPlugin {
         }
         const config = await this.loadConfig(false);
         const agentId = readString(config.hermesAgent) || "main";
-        const globalConfig = await readHermesPluginConfig(this.serviceStateDir);
-        const { agentConfig } = this.readAgentConfig(globalConfig, agentId);
+        let globalConfig = await readHermesPluginConfig(this.serviceStateDir);
+        let { agentConfig } = this.readAgentConfig(globalConfig, agentId);
+        if (!agentConfig) {
+            const mainConfig = await readHermesMainConfig().catch(() => undefined);
+            const mainResult = this.readAgentConfig(mainConfig, agentId);
+            if (mainResult.agentConfig) {
+                globalConfig = mainConfig;
+                agentConfig = mainResult.agentConfig;
+            }
+        }
         if (!agentConfig) {
             throw new Error(`没有找到 id 为 ${agentId} 的 Hermes agent。`);
         }
@@ -18369,6 +18385,29 @@ class XiaoaiCloudPlugin {
         });
     }
 
+    private sanitizeAssistantReplyText(value: any): string | undefined {
+        const raw = readString(value);
+        if (!raw) {
+            return undefined;
+        }
+        const withoutClosedOutOfBandBlocks = raw.replace(
+            /\[OUT-OF-BAND USER MESSAGE[^\]]*\][\s\S]*?\[\/OUT-OF-BAND USER MESSAGE\]/gi,
+            ""
+        );
+        const withoutOpenOutOfBandBlock = withoutClosedOutOfBandBlocks.replace(
+            /\[OUT-OF-BAND USER MESSAGE[^\]]*\][\s\S]*$/gi,
+            ""
+        );
+        const sanitized = withoutOpenOutOfBandBlock.trim();
+        if (
+            /\[OUT-OF-BAND USER MESSAGE/i.test(raw) &&
+            /^(?:Hermes Edge TTS 回复|Hermes 文字回复|Edge TTS 回传)$/i.test(sanitized)
+        ) {
+            return undefined;
+        }
+        return sanitized || undefined;
+    }
+
     private normalizeReplyPayloads(value: any): ReplyPayload[] {
         if (!Array.isArray(value)) {
             return [];
@@ -18378,7 +18417,7 @@ class XiaoaiCloudPlugin {
             if (!item || typeof item !== "object") {
                 continue;
             }
-            const text = readString((item as any).text);
+            const text = this.sanitizeAssistantReplyText((item as any).text);
             const mediaUrl = normalizeAudioPlaybackInput(readString((item as any).mediaUrl));
             const mediaUrls = Array.isArray((item as any).mediaUrls)
                 ? (item as any).mediaUrls
@@ -18406,7 +18445,7 @@ class XiaoaiCloudPlugin {
         }
 
         const textReplies = payloads
-            .map((payload) => readString(payload.text))
+            .map((payload) => this.sanitizeAssistantReplyText(payload.text))
             .filter((item): item is string => Boolean(item));
         const mediaReplies = payloads.flatMap((payload) => {
             const urls = [
@@ -18791,7 +18830,7 @@ class XiaoaiCloudPlugin {
         }
 
         const joined = fragments.join("\n").trim();
-        return joined || undefined;
+        return this.sanitizeAssistantReplyText(joined);
     }
 
     private normalizeResponsesReplyPayloads(value: any): ReplyPayload[] {
@@ -18888,8 +18927,12 @@ class XiaoaiCloudPlugin {
                     (rawBody
                         ? readJsonObject<Record<string, any>>(rawBody, "Hermes 非流式接口")
                         : {});
+                const payloads = this.normalizeResponsesReplyPayloads(result);
+                if (payloads.length === 0) {
+                    throw new Error("Hermes Responses 只返回了内部 out-of-band 消息或空回复。");
+                }
                 console.log(`-> [${label}] 已走 Hermes 官方非流式 /v1/responses`);
-                return this.normalizeResponsesReplyPayloads(result);
+                return payloads;
             } catch (error) {
                 lastError = new Error(
                     `${endpointUrl} 调用失败: ${this.errorMessage(error)}`
@@ -18939,10 +18982,11 @@ class XiaoaiCloudPlugin {
         }
 
         const result = await response.json() as any;
-        const replyText = result?.choices?.[0]?.message?.content?.trim();
+        const rawReplyText = result?.choices?.[0]?.message?.content?.trim();
+        const replyText = this.sanitizeAssistantReplyText(rawReplyText);
 
         if (!replyText) {
-            return [];
+            throw new Error("Hermes API 只返回了内部 out-of-band 消息或空回复。");
         }
 
         console.log(`-> [${label}] Hermes reply: ${replyText.slice(0, 100)}...`);
@@ -18999,7 +19043,9 @@ class XiaoaiCloudPlugin {
         }
 
         const result = await response.json() as any;
-        const replyText = result?.choices?.[0]?.message?.content?.trim();
+        const replyText = this.sanitizeAssistantReplyText(
+            result?.choices?.[0]?.message?.content?.trim()
+        );
 
         if (!replyText) {
             return [];
