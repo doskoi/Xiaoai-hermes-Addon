@@ -18909,6 +18909,10 @@ class XiaoaiCloudPlugin {
         activeRun: ActiveVoiceAgentRun
     ): Promise<ReplyPayload[]> {
         const hermesApiUrl = config.hermesApiUrl || process.env.HERMES_API_URL || "http://127.0.0.1:8642";
+        const hermesApiKey = pickFirstString(
+            process.env.HERMES_API_KEY,
+            process.env.API_SERVER_KEY
+        );
 
         const messages = [
             {
@@ -18925,7 +18929,10 @@ class XiaoaiCloudPlugin {
 
         const response = await fetch(`${hermesApiUrl}/v1/chat/completions`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+                "Content-Type": "application/json",
+                ...(hermesApiKey ? { "Authorization": `Bearer ${hermesApiKey}` } : {}),
+            },
             body: JSON.stringify({
                 model: "xiaoai",
                 messages,
