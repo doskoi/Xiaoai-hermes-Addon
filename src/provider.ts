@@ -1,7 +1,9 @@
 import path from "path";
+import { createReadStream } from "fs";
 import { mkdir, readFile, readdir, stat, unlink, utimes, writeFile } from "fs/promises";
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import { execFile, spawn } from "child_process";
+import { createServer, Server } from "http";
 import { networkInterfaces } from "os";
 import { fileURLToPath } from "url";
 import JSON5 from "json5";
@@ -96,6 +98,11 @@ interface PluginConfig {
     wakeWordPattern: string;
     dialogWindowSeconds: number;
     audioTailPaddingMs: number;
+    replyTtsProvider?: string;
+    edgeTtsVoice: string;
+    edgeTtsRate?: string;
+    edgeTtsVolume?: string;
+    edgeTtsPitch?: string;
     llmApiUrl?: string;
     llmApiKey?: string;
     llmModel?: string;
@@ -183,6 +190,7 @@ interface ConsoleBootstrapPayload {
     contextWindow?: number;
     voiceSystemPrompt: string;
     transitionPhrases: string[];
+    replyTts?: ConsoleReplyTtsState;
     debugLogEnabled: boolean;
     voiceContextMaxTurns: number;
     voiceContextMaxChars: number;
@@ -222,6 +230,21 @@ interface ConsoleBootstrapPayload {
     workspaceFiles?: ConsoleWorkspaceState;
     audioCalibration?: ConsoleAudioCalibrationState;
     conversationInterceptCalibration?: ConsoleConversationInterceptCalibrationState;
+}
+
+interface ConsoleReplyTtsVoiceOption {
+    value: string;
+    label: string;
+}
+
+interface ConsoleReplyTtsState {
+    enabled: boolean;
+    provider: string;
+    voice: string;
+    voices: ConsoleReplyTtsVoiceOption[];
+    rate?: string;
+    volume?: string;
+    pitch?: string;
 }
 
 interface ConsoleSpeakerAudioLatencyProfile {
@@ -562,6 +585,20 @@ interface ConversationInterceptSupplementalGuardState {
 }
 
 const DEFAULT_TRANSITION_PHRASES = ["让我想想", "嗯，稍等一下", "好的，我想想"];
+const EDGE_TTS_VOICE_OPTIONS: ConsoleReplyTtsVoiceOption[] = [
+    { value: "zh-CN-XiaoxiaoNeural", label: "晓晓 · 普通话女声" },
+    { value: "zh-CN-XiaoyiNeural", label: "晓伊 · 普通话女声" },
+    { value: "zh-CN-YunjianNeural", label: "云健 · 普通话男声" },
+    { value: "zh-CN-YunxiNeural", label: "云希 · 普通话男声" },
+    { value: "zh-CN-YunxiaNeural", label: "云夏 · 普通话男声" },
+    { value: "zh-CN-YunyangNeural", label: "云扬 · 普通话男声" },
+    { value: "zh-CN-liaoning-XiaobeiNeural", label: "晓北 · 辽宁女声" },
+    { value: "zh-CN-shaanxi-XiaoniNeural", label: "晓妮 · 陕西女声" },
+    { value: "zh-HK-HiuGaaiNeural", label: "HiuGaai · 粤语女声" },
+    { value: "zh-HK-WanLungNeural", label: "WanLung · 粤语男声" },
+    { value: "zh-TW-HsiaoChenNeural", label: "HsiaoChen · 台湾女声" },
+    { value: "zh-TW-YunJheNeural", label: "YunJhe · 台湾男声" },
+];
 const DEFAULT_WAKE_WORD_PATTERN = "小[虾瞎侠下夏霞]";
 const DEFAULT_DIALOG_WINDOW_SECONDS = 30;
 const DEFAULT_AUTH_PORT = 17890;
@@ -685,7 +722,9 @@ const MAX_AUDIO_RELAY_ENTRIES = 24;
 const INTERNAL_AUDIO_RELAY_SCHEME = "xiaoai-relay";
 const TTS_BRIDGE_CACHE_TTL_MS = 30 * 60 * 1000;
 const MAX_TTS_BRIDGE_CACHE_FILES = 32;
-const TTS_BRIDGE_CACHE_FORMAT_VERSION = "v3";
+const TTS_BRIDGE_CACHE_FORMAT_VERSION = "v6";
+const EDGE_TTS_TIMEOUT_MS = 45_000;
+const EDGE_TTS_MIN_AUDIO_DURATION_MS = 9_000;
 const AUDIO_PLAYBACK_VERIFY_DELAYS_MS = [80, 180, 320];
 const AUDIO_PLAYBACK_BOOTSTRAP_VERIFY_DELAYS_MS = [420, 700];
 const AUDIO_PLAYBACK_FIRST_RELAY_HIT_GRACE_DELAYS_MS = [420, 700];
@@ -2566,12 +2605,16 @@ async function resolvePluginConfig(
     api: any,
     options?: { stateDir?: string }
 ): Promise<PluginConfig> {
-    const apiConfig = await readApiConfig(api);
     const env = process.env;
-    const globalConfig = await readHermesPluginConfig();
     const storageDir = resolvePluginStorageDir({
         serviceStateDir: options?.stateDir,
     });
+    const globalConfig = await readHermesPluginConfig(options?.stateDir);
+    const apiConfig = Object.assign(
+        {},
+        globalConfig || {},
+        await readApiConfig(api)
+    );
     const defaultProfilePath = defaultStateStorePath(storageDir);
 
     const stateStorePath =
@@ -2678,6 +2721,21 @@ async function resolvePluginConfig(
             readNumber(env.XIAOAI_CLOUD_AUDIO_TAIL_PADDING_MS) ??
             readNumber(persisted.audioTailPaddingMs)
     );
+    const replyTtsProvider = pickFirstString(
+        apiConfig.replyTtsProvider,
+        env.XIAOAI_CLOUD_REPLY_TTS_PROVIDER
+    );
+    const edgeTtsConfig =
+        globalConfig?.tts && typeof globalConfig.tts === "object"
+            ? (globalConfig.tts as Record<string, any>).edge
+            : undefined;
+    const edgeTtsVoice =
+        pickFirstString(
+            apiConfig.edgeTtsVoice,
+            env.XIAOAI_CLOUD_EDGE_TTS_VOICE,
+            edgeTtsConfig?.voice,
+            "zh-CN-XiaoxiaoNeural"
+        ) || "zh-CN-XiaoxiaoNeural";
     const explicitChannel = pickFirstString(
         apiConfig.notificationChannel,
         env.XIAOAI_CLOUD_NOTIFICATION_CHANNEL
@@ -2819,6 +2877,23 @@ async function resolvePluginConfig(
             300
         ),
         audioTailPaddingMs,
+        replyTtsProvider,
+        edgeTtsVoice,
+        edgeTtsRate: pickFirstString(
+            apiConfig.edgeTtsRate,
+            env.XIAOAI_CLOUD_EDGE_TTS_RATE,
+            edgeTtsConfig?.rate
+        ),
+        edgeTtsVolume: pickFirstString(
+            apiConfig.edgeTtsVolume,
+            env.XIAOAI_CLOUD_EDGE_TTS_VOLUME,
+            edgeTtsConfig?.volume
+        ),
+        edgeTtsPitch: pickFirstString(
+            apiConfig.edgeTtsPitch,
+            env.XIAOAI_CLOUD_EDGE_TTS_PITCH,
+            edgeTtsConfig?.pitch
+        ),
     };
 }
 
@@ -2928,6 +3003,10 @@ class XiaoaiCloudPlugin {
     private lastAudioCalibration?: PersistedAudioCalibrationSummary;
     private lastConversationInterceptCalibration?: PersistedConversationInterceptCalibrationSummary;
     private readonly ttsBridgeInflightAssets = new Map<string, Promise<GeneratedAudioAsset>>();
+    private ttsStaticServer?: Server;
+    private ttsStaticPort?: number;
+    private ttsStaticDir?: string;
+    private ttsStaticBaseUrl?: string;
     private ffmpegAvailable?: boolean;
     private ffmpegAvailabilityProbe?: Promise<boolean>;
     private ffmpegAvailabilityExpiresAt = 0;
@@ -3017,6 +3096,7 @@ class XiaoaiCloudPlugin {
             await this.loginPortal.stop();
             this.loginPortal = undefined;
         }
+        await this.stopTtsStaticFileServer();
 
         this.activeVoiceAgentRuns = [];
         this.pendingAgentPromptCount = 0;
@@ -5049,6 +5129,7 @@ class XiaoaiCloudPlugin {
                 DEFAULT_XIAOAI_AGENT_WORKSPACE_PROMPT,
             transitionPhrases:
                 config?.transitionPhrases?.slice() || DEFAULT_TRANSITION_PHRASES.slice(),
+            replyTts: this.buildConsoleReplyTtsState(config),
             debugLogEnabled: config?.debugLogEnabled ?? DEFAULT_DEBUG_LOG_ENABLED,
             voiceContextMaxTurns:
                 config?.voiceContextMaxTurns ?? DEFAULT_VOICE_CONTEXT_MAX_TURNS,
@@ -5125,6 +5206,9 @@ class XiaoaiCloudPlugin {
         const afterMs = readNumber(options?.afterMs);
         const beforeMs = readNumber(options?.beforeMs);
         return entries.find((entry) => {
+            if (readString(entry?.kind) === "console.reply_tts_test") {
+                return false;
+            }
             if (!normalizeRemoteMediaUrl(readString(entry?.audioUrl))) {
                 return false;
             }
@@ -5213,6 +5297,79 @@ class XiaoaiCloudPlugin {
         await writeFile(configPath, JSON.stringify(current, null, 2) + "\n", "utf8");
         // Invalidate cached config
         this.config = undefined;
+    }
+
+    private buildConsoleReplyTtsState(config?: PluginConfig | null): ConsoleReplyTtsState {
+        const configuredVoice =
+            readString(config?.edgeTtsVoice) || "zh-CN-XiaoxiaoNeural";
+        const voices = EDGE_TTS_VOICE_OPTIONS.some(
+            (item) => item.value === configuredVoice
+        )
+            ? EDGE_TTS_VOICE_OPTIONS
+            : [
+                ...EDGE_TTS_VOICE_OPTIONS,
+                { value: configuredVoice, label: `${configuredVoice} · 当前配置` },
+            ];
+        const provider = readString(config?.replyTtsProvider) || "";
+        return {
+            enabled: provider.toLowerCase() === "edge",
+            provider,
+            voice: configuredVoice,
+            voices,
+            rate: config?.edgeTtsRate,
+            volume: config?.edgeTtsVolume,
+            pitch: config?.edgeTtsPitch,
+        };
+    }
+
+    private async updateReplyTtsSettings(input: {
+        enabled?: boolean;
+        provider?: string;
+        voice?: string;
+        rate?: string;
+        volume?: string;
+        pitch?: string;
+    }) {
+        const config = await this.loadConfig(false);
+        const previous = this.buildConsoleReplyTtsState(config);
+        const explicitProvider = readString(input.provider)?.toLowerCase();
+        const enabled =
+            typeof input.enabled === "boolean"
+                ? input.enabled
+                : explicitProvider
+                    ? explicitProvider === "edge"
+                    : previous.enabled;
+        const voice =
+            readString(input.voice) ||
+            readString(config.edgeTtsVoice) ||
+            "zh-CN-XiaoxiaoNeural";
+        const rate = readString(input.rate) || config.edgeTtsRate || "+0%";
+        const volume = readString(input.volume) || config.edgeTtsVolume || "+0%";
+        const pitch = readString(input.pitch) || config.edgeTtsPitch || "+0Hz";
+        await this.persistConfigUpdates({
+            replyTtsProvider: enabled ? "edge" : "",
+            edgeTtsVoice: voice,
+            edgeTtsRate: rate,
+            edgeTtsVolume: volume,
+            edgeTtsPitch: pitch,
+        });
+        const nextConfig = await this.loadConfig(true);
+        if (enabled) {
+            await this.ensureTtsStaticFileServer(nextConfig);
+        } else {
+            await this.stopTtsStaticFileServer();
+        }
+        const next = this.buildConsoleReplyTtsState(nextConfig);
+        return {
+            previous,
+            next,
+            changed:
+                previous.enabled !== next.enabled ||
+                previous.voice !== next.voice ||
+                previous.rate !== next.rate ||
+                previous.volume !== next.volume ||
+                previous.pitch !== next.pitch,
+        };
     }
 
     private async queryAgentModelState(
@@ -5983,6 +6140,13 @@ class XiaoaiCloudPlugin {
             this.miioClient,
             this.specClient
         );
+        if (this.isEdgeReplyTtsEnabled(config)) {
+            await this.ensureTtsStaticFileServer(config).catch((error) =>
+                this.appendDebugTrace("tts_static_server_start_failed", {
+                    reason: this.errorMessage(error),
+                })
+            );
+        }
         await this.primeConversationCursor();
         await this.persistResolvedProfile(config, this.device, false);
         this.lastError = undefined;
@@ -6359,6 +6523,9 @@ class XiaoaiCloudPlugin {
                         title,
                         interrupt,
                         ignoreRecentFailure: forceRetry,
+                        preferDirectUrlPlayback:
+                            Boolean(normalizeLocalMediaPath(url)) ||
+                            this.isHostedAudioRelayUrl(url),
                         consoleEventKind: "console.audio",
                         consoleEventTitle: "控制台让小爱播放音频",
                     });
@@ -6893,6 +7060,76 @@ class XiaoaiCloudPlugin {
                     ok: true,
                     model: modelRef,
                     message: `模型已切换为 ${providerId}/${modelName}。`,
+                });
+                return true;
+            }
+            if (requestMethod === "POST" && action === "hermes/reply-tts") {
+                const body = await readJsonBody(request);
+                const enabled = readBoolean(body?.enabled ?? body?.edgeTtsEnabled);
+                const result = await this.updateReplyTtsSettings({
+                    enabled,
+                    provider: body?.provider,
+                    voice: body?.voice ?? body?.edgeTtsVoice,
+                    rate: body?.rate ?? body?.edgeTtsRate,
+                    volume: body?.volume ?? body?.edgeTtsVolume,
+                    pitch: body?.pitch ?? body?.edgeTtsPitch,
+                });
+                await this.appendConsoleEvent(
+                    "console.reply_tts",
+                    "控制台修改回复 TTS",
+                    result.next.enabled
+                        ? `Edge TTS / ${result.next.voice}`
+                        : "已关闭 Edge TTS，改用小爱原生播报",
+                    "success"
+                );
+                sendJson(response, 200, {
+                    ok: true,
+                    replyTts: result.next,
+                    message: result.changed
+                        ? result.next.enabled
+                            ? `已开启 Edge TTS，语音：${result.next.voice}。`
+                            : "已关闭 Edge TTS，后续回复改用小爱原生播报。"
+                        : result.next.enabled
+                            ? `Edge TTS 当前已经使用 ${result.next.voice}。`
+                            : "Edge TTS 当前已经关闭。",
+                });
+                return true;
+            }
+            if (requestMethod === "POST" && action === "hermes/reply-tts/test") {
+                const configForTest = await this.loadConfig(false);
+                if (!this.isEdgeReplyTtsEnabled(configForTest)) {
+                    sendJson(response, 400, {
+                        error: "Edge TTS 当前未开启，不能测试 Edge 语音。",
+                    });
+                    return true;
+                }
+                await readJsonBody(request).catch(() => ({}));
+                const voice = readString(configForTest.edgeTtsVoice) || "zh-CN-XiaoxiaoNeural";
+                const voiceLabel =
+                    EDGE_TTS_VOICE_OPTIONS.find((item) => item.value === voice)?.label ||
+                    voice;
+                const text = `当前选中的是${voiceLabel}的语音。`;
+                const staticAudio = await this.synthesizeTtsToStaticUrl(text, {
+                    title: "Hermes Edge TTS 测试",
+                });
+                const played = await this.playTtsStaticUrlDirect(staticAudio.url, {
+                    title: "Hermes Edge TTS 测试",
+                    interrupt: true,
+                });
+                await this.appendConsoleEvent(
+                    "console.reply_tts_test",
+                    "控制台测试 Edge TTS",
+                    text,
+                    "success",
+                    { audioUrl: played.url }
+                );
+                sendJson(response, 200, {
+                    ok: true,
+                    message: "Edge TTS 测试音频已开始播放。",
+                    text,
+                    voice,
+                    voiceLabel,
+                    url: played.url,
                 });
                 return true;
             }
@@ -14665,10 +14902,19 @@ class XiaoaiCloudPlugin {
         return undefined;
     }
 
-    private buildTtsBridgeCacheKey(text: string) {
+    private buildTtsBridgeCacheKey(text: string, config?: PluginConfig) {
         return createHash("sha1")
             .update(
-                `${TTS_BRIDGE_CACHE_FORMAT_VERSION}\0${text.trim()}\0${this.getAudioRelayTailPaddingMs()}`,
+                [
+                    TTS_BRIDGE_CACHE_FORMAT_VERSION,
+                    text.trim(),
+                    this.getAudioRelayTailPaddingMs(),
+                    config?.replyTtsProvider || "",
+                    config?.edgeTtsVoice || "",
+                    config?.edgeTtsRate || "",
+                    config?.edgeTtsVolume || "",
+                    config?.edgeTtsPitch || "",
+                ].join("\0"),
                 "utf8"
             )
             .digest("hex");
@@ -15039,7 +15285,100 @@ class XiaoaiCloudPlugin {
         }
     }
 
-    private async generateTtsAsset(text: string): Promise<GeneratedAudioAsset> {
+    private isEdgeReplyTtsEnabled(config?: PluginConfig | null) {
+        return readString(config?.replyTtsProvider)?.toLowerCase() === "edge";
+    }
+
+    private async generateEdgeTtsAsset(
+        text: string,
+        config: PluginConfig
+    ): Promise<GeneratedAudioAsset> {
+        const pythonCommand = readString(config.pythonCommand) || "python3";
+        const cacheDir = await this.getTtsBridgeCacheDir();
+        const outputPath = path.join(
+            cacheDir,
+            `edge-${Date.now()}-${randomBytes(6).toString("hex")}.mp3`
+        );
+        const args = [
+            "-m",
+            "edge_tts",
+            "--voice",
+            config.edgeTtsVoice || "zh-CN-XiaoxiaoNeural",
+            "--text",
+            text,
+            "--write-media",
+            outputPath,
+        ];
+        if (config.edgeTtsRate) {
+            args.push("--rate", config.edgeTtsRate);
+        }
+        if (config.edgeTtsVolume) {
+            args.push("--volume", config.edgeTtsVolume);
+        }
+        if (config.edgeTtsPitch) {
+            args.push("--pitch", config.edgeTtsPitch);
+        }
+
+        try {
+            await new Promise<void>((resolve, reject) => {
+                execFile(
+                    pythonCommand,
+                    args,
+                    { timeout: EDGE_TTS_TIMEOUT_MS },
+                    (error, stdout, stderr) => {
+                        if (!error) {
+                            resolve();
+                            return;
+                        }
+                        const message =
+                            readString(stderr) ||
+                            readString(stdout) ||
+                            this.errorMessage(error);
+                        reject(new Error(message));
+                    }
+                );
+            });
+            let audioBuffer: Buffer = Buffer.from(await readFile(outputPath));
+            if (audioBuffer.length === 0) {
+                throw new Error("edge-tts 没有生成音频内容。");
+            }
+            const durationMs = await this.probeLocalAudioDurationMs(outputPath);
+            const tailPaddingMs =
+                typeof durationMs === "number" && durationMs > 0
+                    ? Math.max(
+                          this.getAudioRelayTailPaddingMs(),
+                          EDGE_TTS_MIN_AUDIO_DURATION_MS - durationMs
+                      )
+                    : Math.max(this.getAudioRelayTailPaddingMs(), 6_000);
+            try {
+                audioBuffer = await this.transcodeBufferedAudioToMp3Buffer(
+                    audioBuffer,
+                    ".mp3",
+                    tailPaddingMs
+                );
+            } catch (error) {
+                void this.appendDebugTrace("edge_tts_standardize_failed", {
+                    voice: config.edgeTtsVoice,
+                    durationMs,
+                    tailPaddingMs,
+                    reason: this.errorMessage(error),
+                });
+            }
+            return {
+                audioBuffer,
+                audioExtension: ".mp3",
+                cacheHit: false,
+            };
+        } finally {
+            unlink(outputPath).catch(() => undefined);
+        }
+    }
+
+    private async generateTtsAsset(
+        text: string,
+        inputConfig?: PluginConfig
+    ): Promise<GeneratedAudioAsset> {
+        const config = inputConfig || (await this.loadConfig(false));
         const ttsRuntime = this.api?.runtime?.tts as
             | {
                   textToSpeech?: (params: {
@@ -15071,6 +15410,9 @@ class XiaoaiCloudPlugin {
         );
 
         if (ttsMethods.length === 0) {
+            if (this.isEdgeReplyTtsEnabled(config)) {
+                return this.generateEdgeTtsAsset(text, config);
+            }
             throw new Error("当前 Hermes runtime 没有暴露官方 TTS 能力。");
         }
 
@@ -15116,6 +15458,13 @@ class XiaoaiCloudPlugin {
         }
 
         if (!audioBuffer || audioBuffer.length === 0) {
+            if (this.isEdgeReplyTtsEnabled(config)) {
+                void this.appendDebugTrace("tts_bridge_edge_fallback", {
+                    failures,
+                    voice: config.edgeTtsVoice,
+                });
+                return this.generateEdgeTtsAsset(text, config);
+            }
             throw new Error(
                 [
                     "Hermes runtime TTS 合成失败。",
@@ -15135,7 +15484,8 @@ class XiaoaiCloudPlugin {
 
     private async getOrCreateTtsAsset(text: string) {
         const normalizedText = text.trim();
-        const cacheKey = this.buildTtsBridgeCacheKey(normalizedText);
+        const config = await this.loadConfig(false);
+        const cacheKey = this.buildTtsBridgeCacheKey(normalizedText, config);
         const cached = await this.readTtsBridgeCachedAsset(cacheKey);
         if (cached) {
             void this.appendDebugTrace("tts_bridge_cache_hit", {
@@ -15156,7 +15506,7 @@ class XiaoaiCloudPlugin {
                     return cachedAfterPrune;
                 }
 
-                const generated = await this.generateTtsAsset(normalizedText);
+                const generated = await this.generateTtsAsset(normalizedText, config);
                 await this.persistTtsBridgeCachedAsset(
                     cacheKey,
                     generated.audioExtension,
@@ -15199,6 +15549,196 @@ class XiaoaiCloudPlugin {
             throw new Error("TTS 桥接失败：没有可用的本地音频 relay 地址。");
         }
         return relayUrl;
+    }
+
+    private async pruneTtsStaticFiles(dir: string, nowMs = Date.now()) {
+        for (const name of await readdir(dir).catch(() => [])) {
+            if (!/\.mp3$/i.test(name)) {
+                continue;
+            }
+            const filePath = path.join(dir, name);
+            const stats = await stat(filePath).catch(() => undefined);
+            if (!stats?.isFile()) {
+                continue;
+            }
+            if (stats.mtimeMs + TTS_BRIDGE_CACHE_TTL_MS < nowMs) {
+                unlink(filePath).catch(() => undefined);
+            }
+        }
+    }
+
+    private async stopTtsStaticFileServer() {
+        if (!this.ttsStaticServer) {
+            return;
+        }
+        const port = this.ttsStaticPort;
+        await new Promise<void>((resolve) => {
+            this.ttsStaticServer?.close(() => resolve());
+        }).catch(() => undefined);
+        this.ttsStaticServer = undefined;
+        this.ttsStaticPort = undefined;
+        this.ttsStaticDir = undefined;
+        this.ttsStaticBaseUrl = undefined;
+        await this.appendDebugTrace("tts_static_server_stopped", {
+            port,
+        }).catch(() => undefined);
+    }
+
+    private async ensureTtsStaticFileServer(config?: PluginConfig) {
+        const resolvedConfig = config || (await this.loadConfig(false));
+        const dir = path.join(resolvedConfig.storageDir, "tts-static");
+        await mkdir(dir, { recursive: true });
+        if (this.ttsStaticServer && this.ttsStaticDir === dir && this.ttsStaticBaseUrl) {
+            return {
+                dir,
+                baseUrl: this.ttsStaticBaseUrl,
+            };
+        }
+
+        const lanHost = readLocalLanIpv4Addresses()[0];
+        if (!lanHost) {
+            throw new Error("没有找到可供小爱音箱访问的局域网 IP，无法测试 Edge TTS。");
+        }
+
+        const makeServer = () =>
+            createServer(async (request, response) => {
+                try {
+                    const requestUrl = new URL(
+                        request.url || "/",
+                        `http://${request.headers.host || "localhost"}`
+                    );
+                    const fileName = path.basename(decodeURIComponent(requestUrl.pathname));
+                    if (!/^[a-z0-9-]+\.mp3$/i.test(fileName)) {
+                        response.statusCode = 404;
+                        response.end("Not found");
+                        return;
+                    }
+                    const filePath = path.join(dir, fileName);
+                    const stats = await stat(filePath).catch(() => undefined);
+                    if (!stats?.isFile()) {
+                        response.statusCode = 404;
+                        response.end("Not found");
+                        return;
+                    }
+                    response.statusCode = 200;
+                    response.setHeader("Content-Type", "audio/mpeg");
+                    response.setHeader("Content-Length", String(stats.size));
+                    response.setHeader("Accept-Ranges", "bytes");
+                    if ((request.method || "GET").toUpperCase() === "HEAD") {
+                        response.end();
+                        return;
+                    }
+                    createReadStream(filePath).pipe(response);
+                } catch (error) {
+                    if (!response.headersSent) {
+                        response.statusCode = 500;
+                        response.end(this.errorMessage(error));
+                    } else {
+                        response.destroy(error instanceof Error ? error : undefined);
+                    }
+                }
+            });
+
+        let lastError: unknown;
+        for (let port = 8050; port <= 8090; port += 1) {
+            const server = makeServer();
+            try {
+                await new Promise<void>((resolve, reject) => {
+                    const onError = (error: unknown) => {
+                        server.off("listening", onListening);
+                        reject(error);
+                    };
+                    const onListening = () => {
+                        server.off("error", onError);
+                        resolve();
+                    };
+                    server.once("error", onError);
+                    server.once("listening", onListening);
+                    server.listen(port, "0.0.0.0");
+                });
+                this.ttsStaticServer = server;
+                this.ttsStaticPort = port;
+                this.ttsStaticDir = dir;
+                this.ttsStaticBaseUrl = `http://${lanHost}:${port}`;
+                await this.appendDebugTrace("tts_static_server_started", {
+                    dir,
+                    port,
+                    baseUrl: this.ttsStaticBaseUrl,
+                });
+                return {
+                    dir,
+                    baseUrl: this.ttsStaticBaseUrl,
+                };
+            } catch (error) {
+                lastError = error;
+                server.close();
+            }
+        }
+
+        throw new Error(
+            `无法启动 Edge TTS 测试静态服务（8050-8090 都不可用）：${this.errorMessage(lastError)}`
+        );
+    }
+
+    private async synthesizeTtsToStaticUrl(text: string, options?: { title?: string }) {
+        const config = await this.loadConfig(false);
+        const { dir, baseUrl } = await this.ensureTtsStaticFileServer(config);
+        await this.pruneTtsStaticFiles(dir);
+        const generated = await this.getOrCreateTtsAsset(text);
+        const fileName = `edge-${Date.now()}-${randomBytes(6).toString("hex")}.mp3`;
+        const filePath = path.join(dir, fileName);
+        await writeFile(filePath, generated.audioBuffer);
+        return {
+            url: `${baseUrl.replace(/\/+$/, "")}/${fileName}`,
+            filePath,
+            title: this.normalizeAudioReplyTitle(options?.title) || text,
+        };
+    }
+
+    private async playTtsStaticUrlDirect(
+        url: string,
+        options?: { title?: string; interrupt?: boolean }
+    ) {
+        const { device, mina } = await this.ensureActionContext();
+        if (options?.interrupt !== false) {
+            await this.stopSpeaker({ fast: true, preserveLoopGuard: false }).catch(() => false);
+            await sleep(180);
+        }
+        const response = await mina.playerPlayUrl(device.minaDeviceId, url, 1, {
+            omitMedia: true,
+        });
+        const code = Number((response as any)?.code);
+        const innerCode = Number((response as any)?.data?.code);
+        if ((Number.isFinite(code) && code !== 0) || (Number.isFinite(innerCode) && innerCode !== 0)) {
+            throw new Error(`小米云端拒绝播放 Edge TTS 测试音频: ${JSON.stringify(response)}`);
+        }
+
+        let lastSnapshot: SpeakerPlaybackSnapshot | null | undefined;
+        for (const delayMs of [350, 700, 1000, 1400, 1800, 2400]) {
+            await sleep(delayMs);
+            lastSnapshot = this.readSpeakerPlaybackSnapshot(
+                await mina.playerGetStatus(device.minaDeviceId).catch(() => undefined)
+            );
+            if (this.isSpeakerPlaybackActivelyPlaying(lastSnapshot)) {
+                const detail = this.describeAudioReply(url, options?.title);
+                this.recordConsoleEvent(
+                    "console.reply_tts_test",
+                    "控制台测试 Edge TTS",
+                    detail,
+                    "success",
+                    { audioUrl: url }
+                );
+                return {
+                    url,
+                    detail,
+                    snapshot: lastSnapshot,
+                };
+            }
+        }
+
+        throw new Error(
+            `Edge TTS 音频已提交，但音箱没有进入播放状态。最后状态：${JSON.stringify(lastSnapshot || {})}`
+        );
     }
 
     private async finalizeSpokenToolReply(
@@ -15953,6 +16493,7 @@ class XiaoaiCloudPlugin {
             interrupt?: boolean;
             ignoreRecentFailure?: boolean;
             armDialogWindow?: boolean;
+            preferDirectUrlPlayback?: boolean;
             consoleEventKind?: string;
             consoleEventTitle?: string;
         }
@@ -16035,7 +16576,10 @@ class XiaoaiCloudPlugin {
         const preferRelay =
             allowRelayStrategies &&
             this.shouldPreferRelayAudioUrl(capabilityUrl);
-        const preferMusic = this.shouldPreferStructuredMusic(speakerUrl);
+        const preferMusic =
+            options?.preferDirectUrlPlayback === true
+                ? false
+                : this.shouldPreferStructuredMusic(speakerUrl);
         const canTranscodeToMp3 =
             allowRelayStrategies && (await this.probeFfmpegAvailability());
         const preferMp3Relay = canTranscodeToMp3 && this.shouldPreferMp3Relay(capabilityUrl);
@@ -16121,16 +16665,19 @@ class XiaoaiCloudPlugin {
                 );
 
                 if (strategy.endsWith("direct")) {
-                    const directTypes = Array.from(
-                        new Set([EXTERNAL_AUDIO_STATIC_PLAY_TYPE, 1])
-                    );
+                    const directTypes = options?.preferDirectUrlPlayback === true
+                        ? [1, EXTERNAL_AUDIO_STATIC_PLAY_TYPE]
+                        : [EXTERNAL_AUDIO_STATIC_PLAY_TYPE, 1];
+                    const directMediaCandidates = options?.preferDirectUrlPlayback === true
+                        ? [undefined, ...SPEAKER_PLAY_URL_MEDIA_CANDIDATES]
+                        : SPEAKER_PLAY_URL_MEDIA_CANDIDATES;
                     for (const directType of directTypes) {
-                        for (const media of SPEAKER_PLAY_URL_MEDIA_CANDIDATES) {
+                        for (const media of directMediaCandidates) {
                             const direct = await mina.playerPlayUrl(
                                 device.minaDeviceId,
                                 candidateUrl,
                                 directType,
-                                { media }
+                                media ? { media } : { omitMedia: true }
                             );
                             const directAcceptedAtMs = Date.now();
                             const directCode = Number((direct as any)?.code);
@@ -16141,7 +16688,7 @@ class XiaoaiCloudPlugin {
                                 strategy,
                                 candidateUrl,
                                 directType,
-                                media,
+                                media: media || "",
                                 directCode,
                                 relayHitCountBefore: relayUsageBefore?.hitCount,
                             };
@@ -18492,6 +19039,55 @@ class XiaoaiCloudPlugin {
             }
             this.markActiveVoiceAgentSpoken(joined, activeRun.sessionKey);
             this.waitingForResponse = false;
+            const config = await this.loadConfig(false).catch(() => this.config);
+            if (this.isEdgeReplyTtsEnabled(config)) {
+                try {
+                    const staticAudio = await this.synthesizeTtsToStaticUrl(joined, {
+                        title: "Hermes Edge TTS 回复",
+                    });
+                    const played = await this.playTtsStaticUrlDirect(staticAudio.url, {
+                        title: "Hermes Edge TTS 回复",
+                        interrupt: false,
+                    });
+                    this.lastSpeech = {
+                        text: joined,
+                        timeMs: Date.now(),
+                    };
+                    this.lastSpeakTime = Date.now() / 1000;
+                    this.armDialogWindow(this.lastSpeakTime);
+                    this.recordVoiceContextTurn("assistant", joined, activeRun.sessionKey);
+                    this.recordConsoleEvent(
+                        "tool.audio",
+                        "Hermes Edge TTS 回复",
+                        joined,
+                        "success",
+                        { audioUrl: played?.url || staticAudio.url }
+                    );
+                    void this.sendNotification(joined, "Edge TTS 回传", {
+                        bestEffort: true,
+                    }).catch(() => undefined);
+                    await this.appendDebugTrace("voice_edge_tts_reply_played", {
+                        sessionKey: activeRun.sessionKey,
+                        url: played?.url || staticAudio.url,
+                    });
+                    return;
+                } catch (error) {
+                    const message = this.errorMessage(error);
+                    console.warn(
+                        `-> [TTS] Edge TTS 回复失败，改用小爱原生播报: ${message}`
+                    );
+                    this.recordConsoleEvent(
+                        "tool.audio",
+                        "Edge TTS 失败，改用小爱播报",
+                        message,
+                        "warn"
+                    );
+                    await this.appendDebugTrace("voice_edge_tts_reply_failed", {
+                        sessionKey: activeRun.sessionKey,
+                        reason: message,
+                    });
+                }
+            }
             await this.playText(joined);
             this.lastSpeech = {
                 text: joined,
@@ -19490,6 +20086,22 @@ class XiaoaiCloudPlugin {
                 this.markActiveVoiceAgentSpoken(text);
                 this.waitingForResponse = false;
                 try {
+                    const config = await this.loadConfig(false).catch(() => this.config);
+                    if (this.isEdgeReplyTtsEnabled(config)) {
+                        const staticAudio = await this.synthesizeTtsToStaticUrl(text, {
+                            title: params.title || text,
+                        });
+                        const played = await this.playTtsStaticUrlDirect(staticAudio.url, {
+                            title: readString(params.title) || text,
+                            interrupt: false,
+                        });
+                        return {
+                            content: [{
+                                type: "text",
+                                text: `[SYSTEM]TTS 音频已开始播放: ${played.detail}`,
+                            }],
+                        };
+                    }
                     const playbackUrl = await this.synthesizeTtsToRelayUrl(text, {
                         title: params.title || text,
                     });
@@ -19497,6 +20109,7 @@ class XiaoaiCloudPlugin {
                         title: readString(params.title) || text,
                         interrupt: false,
                         armDialogWindow: true,
+                        preferDirectUrlPlayback: true,
                         consoleEventKind: "tool.tts-audio",
                         consoleEventTitle: "Hermes TTS 桥接播放",
                     });

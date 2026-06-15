@@ -465,6 +465,56 @@ ${renderSharedHead("XiaoAI Cloud Console", assetBasePath)}
                 <div class="card-meta" id="configModelDetail">当前正在读取 xiaoai agent 模型信息…</div>
               </section>
 
+              <section class="surface control-card control-card-reply-tts">
+                <div class="card-head route-card-head">
+                  <div class="card-copy">
+                    <span class="micro-label">回复语音</span>
+                    <div class="card-meta">Hermes 返回文字后，使用 Edge TTS 合成音频再交给音箱播放；关闭后改用小爱原生播报。</div>
+                  </div>
+                  <button
+                    class="soft-btn compact-btn toggle-pill-btn is-active"
+                    id="replyTtsToggle"
+                    type="button"
+                    aria-pressed="true"
+                  >
+                    <strong id="replyTtsLabel">Edge TTS</strong>
+                  </button>
+                </div>
+
+                <label class="field-shell">
+                  <span class="field-label">Edge TTS 语音</span>
+                  <div class="field-inline-row">
+                    <div class="picker-shell">
+                      <div class="picker-root" id="replyTtsVoicePicker">
+                        <select
+                          id="replyTtsVoiceSelect"
+                          class="picker-native"
+                          autocomplete="off"
+                        >
+                          <option value="zh-CN-XiaoxiaoNeural">晓晓 · 普通话女声</option>
+                        </select>
+                        <button
+                          class="picker-trigger"
+                          id="replyTtsVoicePickerTrigger"
+                          type="button"
+                          aria-haspopup="listbox"
+                          aria-expanded="false"
+                          aria-controls="replyTtsVoicePickerPanel"
+                        >
+                          <span class="picker-trigger-text" id="replyTtsVoicePickerText">晓晓 · 普通话女声</span>
+                          <span class="picker-chevron" aria-hidden="true"></span>
+                        </button>
+                        <div class="picker-panel" id="replyTtsVoicePickerPanel" role="listbox" hidden></div>
+                      </div>
+                    </div>
+                    <button class="soft-btn compact-btn" id="replyTtsTestButton" type="button">
+                      测试播放
+                    </button>
+                  </div>
+                </label>
+                <div class="card-meta card-meta-break" id="replyTtsDetail">当前正在读取回复语音设置…</div>
+              </section>
+
               <section class="surface control-card control-card-calibration">
                 <div class="card-head wake-action-head calibration-card-head">
                   <div class="card-copy">

@@ -6718,13 +6718,49 @@ body[data-page="portal-embedded"] .portal-simple-head h1 {
 }
 
 body[data-page="console"] .control-card-model,
+body[data-page="console"] .control-card-reply-tts,
 body[data-page="console"] .control-card-route,
 body[data-page="console"] .control-card-workspace,
 body[data-page="console"] .control-card-calibration {
   overflow: visible;
 }
 
+body[data-page="console"] .inline-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+body[data-page="console"] .field-inline-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+
+body[data-page="console"] .field-inline-row .picker-shell {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+body[data-page="console"] .field-inline-row > .soft-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+@media (max-width: 520px) {
+  body[data-page="console"] .field-inline-row {
+    flex-wrap: wrap;
+  }
+
+  body[data-page="console"] .field-inline-row > .soft-btn {
+    width: 100%;
+  }
+}
+
 body[data-page="console"] .control-card-model:has(.picker-root[data-picker-open="true"]),
+body[data-page="console"] .control-card-reply-tts:has(.picker-root[data-picker-open="true"]),
 body[data-page="console"] .control-card-route:has(.picker-root[data-picker-open="true"]),
 body[data-page="console"] .control-card-workspace:has(.picker-root[data-picker-open="true"]),
 body[data-page="console"] .control-card-calibration:has(.picker-root[data-picker-open="true"]) {

@@ -303,6 +303,8 @@ function initConsolePage() {
     ),
     audioTailPadding: new URL("./api/device/audio-tail-padding", window.location.href),
     hermesModel: new URL("./api/hermes/model", window.location.href),
+    replyTts: new URL("./api/hermes/reply-tts", window.location.href),
+    replyTtsTest: new URL("./api/hermes/reply-tts/test", window.location.href),
     notificationRoute: new URL("./api/hermes/route", window.location.href),
     voiceSystemPrompt: new URL("./api/hermes/voice-system-prompt", window.location.href),
     workspaceFile: new URL("./api/hermes/workspace-file", window.location.href),
@@ -401,6 +403,11 @@ function initConsolePage() {
     hermesModels: [],
     hermesModelLoading: false,
     hermesModelSaving: false,
+    replyTtsEnabled: false,
+    replyTtsVoice: "zh-CN-XiaoxiaoNeural",
+    replyTtsVoices: [],
+    replyTtsSaving: false,
+    replyTtsTesting: false,
     notificationChannel: "",
     notificationTarget: "",
     notificationChannels: [],
@@ -513,6 +520,15 @@ function initConsolePage() {
     configModelPickerText: byId("configModelPickerText"),
     configModelPickerPanel: byId("configModelPickerPanel"),
     configModelDetail: byId("configModelDetail"),
+    replyTtsToggle: byId("replyTtsToggle"),
+    replyTtsLabel: byId("replyTtsLabel"),
+    replyTtsVoiceSelect: byId("replyTtsVoiceSelect"),
+    replyTtsTestButton: byId("replyTtsTestButton"),
+    replyTtsVoicePicker: byId("replyTtsVoicePicker"),
+    replyTtsVoicePickerTrigger: byId("replyTtsVoicePickerTrigger"),
+    replyTtsVoicePickerText: byId("replyTtsVoicePickerText"),
+    replyTtsVoicePickerPanel: byId("replyTtsVoicePickerPanel"),
+    replyTtsDetail: byId("replyTtsDetail"),
     routeChannelSelect: byId("routeChannelSelect"),
     routeChannelPicker: byId("routeChannelPicker"),
     routeChannelPickerTrigger: byId("routeChannelPickerTrigger"),
@@ -559,6 +575,7 @@ function initConsolePage() {
     "control-card-mode",
     "control-card-wakeword",
     "control-card-model",
+    "control-card-reply-tts",
     "control-card-route",
     "control-card-workspace",
     "control-card-debug-log",
@@ -579,6 +596,14 @@ function initConsolePage() {
       text: els.configModelPickerText,
       panel: els.configModelPickerPanel,
       emptyText: "未读取到可用模型",
+    },
+    {
+      select: els.replyTtsVoiceSelect,
+      root: els.replyTtsVoicePicker,
+      trigger: els.replyTtsVoicePickerTrigger,
+      text: els.replyTtsVoicePickerText,
+      panel: els.replyTtsVoicePickerPanel,
+      emptyText: "未读取到 Edge 语音",
     },
     {
       select: els.routeChannelSelect,
@@ -3277,6 +3302,76 @@ function initConsolePage() {
     }
   }
 
+  function normalizeReplyTtsVoiceOption(item) {
+    if (!item || typeof item !== "object") {
+      return null;
+    }
+    const value = String(item.value || item.id || item.voice || "").trim();
+    if (!value) {
+      return null;
+    }
+    const label = String(item.label || item.name || value).trim() || value;
+    return { value, label };
+  }
+
+  function renderReplyTtsControl(replyTts) {
+    const data = replyTts && typeof replyTts === "object" ? replyTts : {};
+    const enabled = Boolean(data.enabled);
+    const voice = String(data.voice || state.replyTtsVoice || "zh-CN-XiaoxiaoNeural").trim();
+    const voices = Array.isArray(data.voices)
+      ? data.voices.map((item) => normalizeReplyTtsVoiceOption(item)).filter(Boolean)
+      : state.replyTtsVoices;
+    state.replyTtsEnabled = enabled;
+    state.replyTtsVoice = voice || "zh-CN-XiaoxiaoNeural";
+    state.replyTtsVoices = voices.length
+      ? voices
+      : [{ value: state.replyTtsVoice, label: state.replyTtsVoice }];
+
+    if (els.replyTtsToggle) {
+      els.replyTtsToggle.classList.toggle("is-active", enabled);
+      els.replyTtsToggle.classList.toggle("is-busy", state.replyTtsSaving);
+      els.replyTtsToggle.setAttribute("aria-pressed", String(enabled));
+      els.replyTtsToggle.disabled = state.replyTtsSaving;
+    }
+    if (els.replyTtsLabel) {
+      els.replyTtsLabel.textContent = enabled ? "Edge TTS" : "小爱原生";
+    }
+    if (els.replyTtsVoiceSelect) {
+      const select = els.replyTtsVoiceSelect;
+      select.replaceChildren();
+      state.replyTtsVoices.forEach((item) => {
+        const option = document.createElement("option");
+        option.value = item.value;
+        option.textContent = item.label;
+        select.appendChild(option);
+      });
+      select.value = state.replyTtsVoice;
+      if (select.value !== state.replyTtsVoice) {
+        const option = document.createElement("option");
+        option.value = state.replyTtsVoice;
+        option.textContent = `${state.replyTtsVoice} · 当前配置`;
+        select.appendChild(option);
+        select.value = state.replyTtsVoice;
+      }
+      select.disabled = state.replyTtsSaving || !enabled;
+    }
+    if (els.replyTtsTestButton) {
+      els.replyTtsTestButton.disabled = state.replyTtsSaving || state.replyTtsTesting || !enabled;
+      els.replyTtsTestButton.classList.toggle("is-busy", state.replyTtsTesting);
+      els.replyTtsTestButton.textContent = state.replyTtsTesting ? "测试中…" : "测试播放";
+    }
+    if (els.replyTtsDetail) {
+      const selectedVoice = state.replyTtsVoices.find(
+        (item) => item.value === state.replyTtsVoice
+      );
+      els.replyTtsDetail.textContent = enabled
+        ? `当前使用：${selectedVoice ? selectedVoice.label : state.replyTtsVoice}。保存后立即影响 Hermes 语音回复。`
+        : "当前关闭 Edge TTS；Hermes 文字回复会交给小爱原生播报。";
+    }
+    syncCustomPickers();
+    scheduleControlMasonryLayout();
+  }
+
   function formatHermesModelContextWindow(value) {
     const safe = Number(value);
     if (!Number.isFinite(safe) || safe <= 0) {
@@ -4759,6 +4854,7 @@ function initConsolePage() {
           : false
       )
     );
+    renderReplyTtsControl(data.replyTts);
     renderCalibrationControl();
     renderDebugLogToggle(data.debugLogEnabled !== false);
     setModeSelection(data.mode || "wake");
@@ -6053,6 +6149,102 @@ function initConsolePage() {
     }
   }
 
+  async function applyReplyTtsSettings(options) {
+    if (state.replyTtsSaving) {
+      return;
+    }
+    const nextEnabled =
+      options && Object.prototype.hasOwnProperty.call(options, "enabled")
+        ? Boolean(options.enabled)
+        : state.replyTtsEnabled;
+    const nextVoice =
+      options && options.voice
+        ? String(options.voice).trim()
+        : state.replyTtsVoice || "zh-CN-XiaoxiaoNeural";
+    state.replyTtsSaving = true;
+    renderReplyTtsControl({
+      enabled: state.replyTtsEnabled,
+      voice: state.replyTtsVoice,
+      voices: state.replyTtsVoices,
+    });
+    try {
+      const payload = await postJson(API.replyTts, {
+        enabled: nextEnabled,
+        voice: nextVoice,
+      });
+      const replyTts =
+        payload && payload.replyTts
+          ? payload.replyTts
+          : {
+              enabled: nextEnabled,
+              voice: nextVoice,
+              voices: state.replyTtsVoices,
+            };
+      renderReplyTtsControl(replyTts);
+      showToast(
+        payload && payload.message
+          ? payload.message
+          : nextEnabled
+            ? `已开启 Edge TTS：${nextVoice}`
+            : "已关闭 Edge TTS。",
+        "success"
+      );
+      await refreshBootstrap(true);
+      if (state.activeTab === "events") {
+        await refreshEvents(true);
+      }
+    } catch (error) {
+      renderReplyTtsControl({
+        enabled: state.replyTtsEnabled,
+        voice: state.replyTtsVoice,
+        voices: state.replyTtsVoices,
+      });
+      showToast(error.message || String(error), "error");
+    } finally {
+      state.replyTtsSaving = false;
+      renderReplyTtsControl({
+        enabled: state.replyTtsEnabled,
+        voice: state.replyTtsVoice,
+        voices: state.replyTtsVoices,
+      });
+    }
+  }
+
+  async function testReplyTtsPlayback() {
+    if (state.replyTtsTesting || !state.replyTtsEnabled) {
+      return;
+    }
+    state.replyTtsTesting = true;
+    renderReplyTtsControl({
+      enabled: state.replyTtsEnabled,
+      voice: state.replyTtsVoice,
+      voices: state.replyTtsVoices,
+    });
+    try {
+      const payload = await postJson(API.replyTtsTest, {});
+      showToast(
+        payload && payload.message ? payload.message : "Edge TTS 测试音频已发送。",
+        "success"
+      );
+      await refreshBootstrap(true);
+      if (state.activeTab === "events") {
+        await refreshEvents(true);
+      }
+    } catch (error) {
+      showToast(error.message || String(error), "error");
+      if (state.activeTab === "events") {
+        await refreshEvents(true);
+      }
+    } finally {
+      state.replyTtsTesting = false;
+      renderReplyTtsControl({
+        enabled: state.replyTtsEnabled,
+        voice: state.replyTtsVoice,
+        voices: state.replyTtsVoices,
+      });
+    }
+  }
+
   async function applyDebugLogEnabled(enabled) {
     if (state.debugLogSaving) {
       return;
@@ -6633,6 +6825,30 @@ function initConsolePage() {
   if (els.forceNonStreamingToggle) {
     els.forceNonStreamingToggle.addEventListener("click", () => {
       void applyForceNonStreamingEnabled(!state.forceNonStreamingEnabled);
+    });
+  }
+
+  if (els.replyTtsToggle) {
+    els.replyTtsToggle.addEventListener("click", () => {
+      void applyReplyTtsSettings({
+        enabled: !state.replyTtsEnabled,
+        voice: state.replyTtsVoice,
+      });
+    });
+  }
+
+  if (els.replyTtsVoiceSelect) {
+    els.replyTtsVoiceSelect.addEventListener("change", () => {
+      void applyReplyTtsSettings({
+        enabled: true,
+        voice: els.replyTtsVoiceSelect.value,
+      });
+    });
+  }
+
+  if (els.replyTtsTestButton) {
+    els.replyTtsTestButton.addEventListener("click", () => {
+      void testReplyTtsPlayback();
     });
   }
 

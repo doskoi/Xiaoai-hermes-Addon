@@ -3162,13 +3162,16 @@ export class MiNAClient {
         deviceId: string,
         url: string,
         type = 1,
-        options?: { media?: string }
+        options?: { media?: string; omitMedia?: boolean }
     ) {
-        return this.ubusRequest(deviceId, "player_play_url", "mediaplayer", {
+        const message: Record<string, any> = {
             url,
             type,
-            media: options?.media || "app_ios"
-        });
+        };
+        if (options?.omitMedia !== true) {
+            message.media = options?.media || "app_ios";
+        }
+        return this.ubusRequest(deviceId, "player_play_url", "mediaplayer", message);
     }
 
     async playerPlayMusic(deviceId: string, data: Record<string, any>) {
