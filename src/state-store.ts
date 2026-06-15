@@ -5,6 +5,7 @@ import { defaultPluginStorageDir } from "./hermes-paths.js";
 export interface PersistedCloudProfile {
     account?: string;
     serverCountry?: string;
+    mode?: "wake" | "proxy" | "silent";
     hardware?: string;
     speakerName?: string;
     miDid?: string;

@@ -63,6 +63,7 @@ interface PluginConfig {
     account?: string;
     password?: string;
     serverCountry: string;
+    mode?: InterceptMode;
     hardware?: string;
     speakerName?: string;
     miDid?: string;
@@ -2392,6 +2393,13 @@ function hardwareFromModel(model: string | undefined): string | undefined {
     return suffix ? suffix.toUpperCase() : undefined;
 }
 
+function normalizeInterceptMode(value: unknown): InterceptMode | undefined {
+    const mode = readString(value);
+    return mode === "wake" || mode === "proxy" || mode === "silent"
+        ? mode
+        : undefined;
+}
+
 function readMinaDeviceModel(device: MinaDeviceInfo | null | undefined): string | undefined {
     if (!device || typeof device !== "object") {
         return undefined;
@@ -2715,6 +2723,10 @@ async function resolvePluginConfig(
             env.MI_PASS
         ),
         serverCountry,
+        mode:
+            normalizeInterceptMode(apiConfig.mode) ||
+            normalizeInterceptMode(env.XIAOAI_CLOUD_MODE) ||
+            normalizeInterceptMode(persisted.mode),
         hardware: pickFirstString(
             apiConfig.hardware,
             env.XIAOAI_CLOUD_HARDWARE,
@@ -3907,6 +3919,7 @@ class XiaoaiCloudPlugin {
             notificationChannel: config.notificationChannel,
             notificationTarget: config.notificationTarget,
             notificationsDisabled: config.notificationsDisabled,
+            mode: config.mode,
             wakeWordPattern: config.wakeWordPattern,
             dialogWindowSeconds: config.dialogWindowSeconds,
             thinkingOff: config.thinkingOff,
@@ -3995,6 +4008,7 @@ class XiaoaiCloudPlugin {
         await this.hydratePersistedAudioCalibrationState(config);
         this.wakeWordPatternSource = config.wakeWordPattern;
         this.wakeWordRegex = new RegExp(config.wakeWordPattern);
+        this.applyInterceptMode(config.mode || "wake");
         this.continuousDialogWindow = clamp(
             Math.round(config.dialogWindowSeconds || DEFAULT_DIALOG_WINDOW_SECONDS),
             5,
@@ -5198,7 +5212,7 @@ class XiaoaiCloudPlugin {
     }
 
 
-    private async persistConfigUpdates(updates: Record<string, string>) {
+    private async persistConfigUpdates(updates: Record<string, any>) {
         const configPath = resolveHermesConfigPath({ serviceStateDir: this.serviceStateDir });
         let current: Record<string, any> = {};
         try {
@@ -6704,6 +6718,11 @@ class XiaoaiCloudPlugin {
                     return true;
                 }
                 const oldMode = this.currentMode;
+                const config = await this.loadConfig(false);
+                const nextConfig: PluginConfig = {
+                    ...config,
+                    mode,
+                };
                 this.applyInterceptMode(mode);
                 const modeNames: Record<InterceptMode, string> = {
                     wake: "唤醒模式",
@@ -6711,12 +6730,14 @@ class XiaoaiCloudPlugin {
                     silent: "静默模式",
                 };
                 if (mode === oldMode) {
+                    await this.persistRuntimeConfig(nextConfig, { mode });
                     sendJson(response, 200, {
                         ok: true,
                         message: `当前已经是「${modeNames[this.currentMode]}」`,
                     });
                     return true;
                 }
+                await this.persistRuntimeConfig(nextConfig, { mode });
                 await this.appendConsoleEvent(
                     "console.mode",
                     "控制台切换模式",
@@ -8004,6 +8025,16 @@ class XiaoaiCloudPlugin {
         }
     }
 
+    private async persistRuntimeConfig(
+        config: PluginConfig,
+        updates: Record<string, any>
+    ) {
+        this.config = config;
+        await this.persistConfigUpdates(updates);
+        this.config = config;
+        await this.persistResolvedProfile(config, this.device, true);
+    }
+
     private async updateWakeWordPattern(patternInput: string) {
         const nextPattern = normalizeWakeWordPatternInput(patternInput);
         const config = await this.loadConfig(false);
@@ -8016,10 +8047,9 @@ class XiaoaiCloudPlugin {
             ...config,
             wakeWordPattern: nextPattern,
         };
-        this.config = nextConfig;
         this.wakeWordPatternSource = nextPattern;
         this.wakeWordRegex = nextRegex;
-        await this.persistResolvedProfile(nextConfig, this.device, true);
+        await this.persistRuntimeConfig(nextConfig, { wakeWordPattern: nextPattern });
         return {
             pattern: nextPattern,
             previousPattern,
@@ -8039,9 +8069,8 @@ class XiaoaiCloudPlugin {
             ...config,
             dialogWindowSeconds: nextSeconds,
         };
-        this.config = nextConfig;
         this.continuousDialogWindow = nextSeconds;
-        await this.persistResolvedProfile(nextConfig, this.device, true);
+        await this.persistRuntimeConfig(nextConfig, { dialogWindowSeconds: nextSeconds });
         return {
             seconds: nextSeconds,
             previousSeconds,
@@ -8063,8 +8092,10 @@ class XiaoaiCloudPlugin {
             ...config,
             pollIntervalMs,
         };
-        this.config = nextConfig;
-        await this.persistResolvedProfile(nextConfig, this.device, true);
+        await this.persistRuntimeConfig(nextConfig, {
+            pollIntervalMs,
+            conversationPollIntervalMs: pollIntervalMs,
+        });
         return {
             pollIntervalMs,
             previousPollIntervalMs,
@@ -8114,8 +8145,9 @@ class XiaoaiCloudPlugin {
             ...config,
             audioTailPaddingMs: tailPaddingMs,
         };
-        this.config = nextConfig;
-        await this.persistResolvedProfile(nextConfig, this.device, true);
+        await this.persistRuntimeConfig(nextConfig, {
+            audioTailPaddingMs: tailPaddingMs,
+        });
         return {
             tailPaddingMs,
             previousTailPaddingMs,
@@ -8165,8 +8197,11 @@ class XiaoaiCloudPlugin {
             notificationTarget: nextTarget,
             notificationsDisabled: disableNotification,
         };
-        this.config = nextConfig;
-        await this.persistResolvedProfile(nextConfig, this.device, true);
+        await this.persistRuntimeConfig(nextConfig, {
+            notificationChannel: nextChannel,
+            notificationTarget: nextTarget,
+            notificationsDisabled: disableNotification,
+        });
 
         return {
             channel: nextChannel,
@@ -8190,8 +8225,7 @@ class XiaoaiCloudPlugin {
             ...config,
             thinkingOff: nextEnabled,
         };
-        this.config = nextConfig;
-        await this.persistResolvedProfile(nextConfig, this.device, true);
+        await this.persistRuntimeConfig(nextConfig, { thinkingOff: nextEnabled });
         return {
             enabled: nextEnabled,
             previousEnabled,
@@ -8216,8 +8250,9 @@ class XiaoaiCloudPlugin {
             ...config,
             forceNonStreaming: nextEnabled,
         };
-        this.config = nextConfig;
-        await this.persistResolvedProfile(nextConfig, this.device, true);
+        await this.persistRuntimeConfig(nextConfig, {
+            forceNonStreaming: nextEnabled,
+        });
         return {
             enabled: nextEnabled,
             previousEnabled,
@@ -8283,8 +8318,9 @@ class XiaoaiCloudPlugin {
                 ...config,
                 voiceSystemPrompt: normalizedContent,
             };
-            this.config = nextConfig;
-            await this.persistResolvedProfile(nextConfig, this.device, true);
+            await this.persistRuntimeConfig(nextConfig, {
+                voiceSystemPrompt: normalizedContent,
+            });
         }
         const file = await this.readWorkspaceFileState(workspacePath, definition.id);
         return {
@@ -8324,8 +8360,9 @@ class XiaoaiCloudPlugin {
             ...config,
             transitionPhrases: nextPhrases,
         };
-        this.config = nextConfig;
-        await this.persistResolvedProfile(nextConfig, this.device, true);
+        await this.persistRuntimeConfig(nextConfig, {
+            transitionPhrases: nextPhrases,
+        });
         return {
             phrases: nextPhrases,
             previousPhrases,
@@ -8343,12 +8380,13 @@ class XiaoaiCloudPlugin {
             ...config,
             debugLogEnabled: nextEnabled,
         };
-        this.config = nextConfig;
         this.accountClient?.setDebugLogEnabled(nextEnabled);
         if (nextEnabled) {
             await this.accountClient?.maintainDebugLog(true).catch(() => undefined);
         }
-        await this.persistResolvedProfile(nextConfig, this.device, true);
+        await this.persistRuntimeConfig(nextConfig, {
+            debugLogEnabled: nextEnabled,
+        });
         return {
             enabled: nextEnabled,
             previousEnabled,
@@ -8389,7 +8427,10 @@ class XiaoaiCloudPlugin {
             );
             this.voiceContextTurns = this.voiceContextTurns.slice(-nextTurns);
         }
-        await this.persistResolvedProfile(nextConfig, this.device, true);
+        await this.persistRuntimeConfig(nextConfig, {
+            voiceContextMaxTurns: nextTurns,
+            voiceContextMaxChars: nextChars,
+        });
         return {
             turns: nextTurns,
             chars: nextChars,
@@ -19737,12 +19778,18 @@ class XiaoaiCloudPlugin {
             }),
             execute: async (_id: string, params: { mode: InterceptMode }) => {
                 const oldMode = this.currentMode;
+                const config = await this.loadConfig(false);
+                const nextConfig: PluginConfig = {
+                    ...config,
+                    mode: params.mode,
+                };
                 const modeNames: Record<InterceptMode, string> = {
                     wake: "唤醒模式",
                     proxy: "代理模式",
                     silent: "静默模式",
                 };
                 if (params.mode === oldMode) {
+                    await this.persistRuntimeConfig(nextConfig, { mode: params.mode });
                     return {
                         content: [{
                             type: "text",
@@ -19752,6 +19799,7 @@ class XiaoaiCloudPlugin {
                 }
 
                 this.applyInterceptMode(params.mode);
+                await this.persistRuntimeConfig(nextConfig, { mode: params.mode });
 
                 console.log(`<- [模式切换/云端] ${modeNames[oldMode]} → ${modeNames[this.currentMode]}`);
                 this.recordConsoleEvent(
