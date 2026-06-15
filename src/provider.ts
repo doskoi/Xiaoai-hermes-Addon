@@ -2469,9 +2469,12 @@ function extractHermesModels(hermesConfig: Record<string, any> | undefined): Con
     const models: ConsoleModelOption[] = [];
     for (const [providerId, providerCfg] of Object.entries(hermesConfig.providers)) {
         const p = providerCfg as any;
-        if (!p?.models || !Array.isArray(p.models)) continue;
+        if (!p?.models) continue;
+        const modelNames = Array.isArray(p.models)
+            ? p.models
+            : Object.keys(p.models);
         const providerLabel = p.name || providerId;
-        for (const modelName of p.models) {
+        for (const modelName of modelNames) {
             const ref = `${providerId}/${modelName}`;
             models.push({
                 ref,
